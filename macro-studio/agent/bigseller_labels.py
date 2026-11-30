@@ -310,14 +310,31 @@ def merge_pdfs(parts: list[Path], dest: Path) -> int:
     return pages
 
 
+def _session(cfg: dict) -> "Bs":
+    """A logged-in BigSeller session. Tries the saved cookie first; if it has
+    expired (or there is none), takes a fresh one from the separate browser
+    profile -- silently when that profile is still signed in, otherwise a
+    login window opens on this PC and waits for you."""
+    if cfg.get("cookie"):
+        bs = Bs(cfg["cookie"])
+        try:
+            bs.check_login()
+            return bs
+        except NotLoggedIn:
+            pass
+    from agent.bigseller_browser_login import get_browser_cookie
+
+    bs = Bs(get_browser_cookie())
+    bs.check_login()
+    save({"cookie": bs.cookie_header()})
+    return bs
+
+
 # ---------------------------------------------------------------- the button
 def preview() -> dict:
     """What is waiting, without downloading anything."""
     cfg = load()
-    if not cfg.get("cookie"):
-        raise NotLoggedIn("No BigSeller cookie saved yet.")
-    bs = Bs(cfg["cookie"])
-    bs.check_login()
+    bs = _session(cfg)
     rows = fetch_pickup_orders(bs)
     grouped = group_orders(rows, cfg["groups"])
     save({"cookie": bs.cookie_header()})
@@ -358,11 +375,7 @@ def download_now() -> dict:
 
 def _download() -> dict:
     cfg = load()
-    if not cfg.get("cookie"):
-        raise NotLoggedIn("No BigSeller cookie saved yet.")
-
-    bs = Bs(cfg["cookie"])
-    bs.check_login()
+    bs = _session(cfg)
 
     rows = fetch_pickup_orders(bs)
     if not rows:
