@@ -56,6 +56,7 @@ class PiguLink(threading.Thread):
         self.ref = 0
         self.connected = False
         self.last_unbox = None
+        self.parts = {}   # photo id -> {piece number: base64 text}
 
     # ------------------------------------------------------------ wire
     def _send(self, event, payload, topic=None):
@@ -97,6 +98,13 @@ class PiguLink(threading.Thread):
             return self.push("state", self.state(full=True))
         if p.get("to") != HOST:
             return
+        if cmd == "photopart":   # one piece of a phone photo; the "photo" command saves it
+            now = time.time()
+            for k in [k for k, v in self.parts.items() if now - v["at"] > 300]:
+                self.parts.pop(k, None)
+            e = self.parts.setdefault(str(p.get("pid")), {"at": now, "d": {}})
+            e["d"][int(p.get("i", 0))] = str(p.get("d") or "")
+            return
         try:
             if cmd == "start":
                 data = self.api["start"](p.get("order"), p.get("request", ""), "started from Pigu", p.get("cam"))
@@ -113,6 +121,8 @@ class PiguLink(threading.Thread):
                 data = self.api["unbox_video"](p)
             elif cmd == "finding":
                 data = self.api["save_finding"](p.get("order"), p.get("issues"), p.get("note"), "Pigu")
+            elif cmd == "photo":
+                data = self.save_photo(p)
             elif cmd == "refresh":
                 data = self.api["ask_refresh"]()
             else:
@@ -120,6 +130,20 @@ class PiguLink(threading.Thread):
             self.push("reply", {"id": rid, "host": HOST, "ok": True, "data": data})
         except Exception as e:
             self.push("reply", {"id": rid, "host": HOST, "ok": False, "error": self.api["clean"](str(e))})
+
+    def save_photo(self, p):
+        pid, n = str(p.get("pid")), int(p.get("n") or 0)
+        for _ in range(100):   # the last pieces may still be on their way
+            e = self.parts.get(pid)
+            if e and n and len(e["d"]) >= n:
+                break
+            time.sleep(0.1)
+        else:
+            self.parts.pop(pid, None)
+            raise RuntimeError("Part of the photo went missing. Take it again.")
+        e = self.parts.pop(pid)
+        raw = base64.b64decode("".join(e["d"][i] for i in range(n)))
+        return self.api["save_phone_photo"](p.get("order"), p.get("name"), "image/jpeg", raw)
 
     @staticmethod
     def small_jpg(raw):

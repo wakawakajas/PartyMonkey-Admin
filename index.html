@@ -7305,6 +7305,7 @@ body.lt:not(.dk) .fpk-it.on{background:#E6E1FD;}
         </div>
         <button class="btn-primary" id="spWatch" style="width:100%;margin-top:8px;">Watch packing now</button>
         <button class="btn-outline" id="spPack" style="width:100%;margin-top:8px;">Generate Packing Video</button>
+        <div class="sp-row" style="margin-top:8px;"><div class="sp-grow"><input type="text" id="spPhName" placeholder="What is this photo? e.g. torn box, wrong colour" autocomplete="off"></div><button class="btn-outline" id="spPhShoot" style="height:40px;" title="Opens the phone camera; the photo goes straight into this order's folder, named after what you typed">&#128241; Take photo</button><input type="file" id="spPhFile" accept="image/*" capture="environment" hidden></div>
         <div class="sp-msg" id="spSelMsg"></div>
         <div class="sp-found" id="spFound"></div>
       </div></div>
@@ -21758,6 +21759,35 @@ spEl('spWatch').addEventListener('click',()=>{
   if(!k){ spMsg('spSelMsg','Restart Sit Pretty on a shop PC (Start Sit Pretty in Pigu) to watch packing here.','err'); return; }
   const h=spS[k].ip;
   window.open('http://'+h+':8787/order?tab=simple&order='+encodeURIComponent(spSel.order),'_blank','noopener');
+});
+// Take photo: the phone shrinks the picture, sends it in small pieces over the
+// same channel, and Sit Pretty saves it in the order's folder (OrderID_torn-box.jpg).
+function spShrink(f){
+  return new Promise((ok,no)=>{
+    const u=URL.createObjectURL(f), im=new Image();
+    im.onload=()=>{ const s=Math.min(1,2000/Math.max(im.naturalWidth,im.naturalHeight)), c=document.createElement('canvas');
+      c.width=Math.round(im.naturalWidth*s); c.height=Math.round(im.naturalHeight*s);
+      c.getContext('2d').drawImage(im,0,0,c.width,c.height); URL.revokeObjectURL(u);
+      ok(c.toDataURL('image/jpeg',0.85).split(',')[1]); };
+    im.onerror=()=>{ URL.revokeObjectURL(u); no(new Error('That photo could not be read. Try again.')); };
+    im.src=u;
+  });
+}
+spEl('spPhShoot').addEventListener('click',()=>{ if(!spSel) return; spEl('spPhFile').value=''; spEl('spPhFile').click(); });
+spEl('spPhFile').addEventListener('change',async e=>{
+  const f=e.target.files&&e.target.files[0]; if(!f||!spSel) return;
+  const b=spEl('spPhShoot'), order=spSel.order; b.disabled=true; b.textContent='Sending…'; spMsg('spSelMsg','Sending the photo…');
+  try{
+    if(!spCh||!spHost) throw new Error('Sit Pretty is not connected');
+    const d=await spShrink(f), pid='p'+Date.now()+'-'+(++spSeq), CH=48000, n=Math.ceil(d.length/CH);
+    for(let k=0;k<n;k++){
+      await spCh.send({type:'broadcast',event:'cmd',payload:{cmd:'photopart',to:spHost,pid,i:k,n,d:d.slice(k*CH,(k+1)*CH)}});
+      await new Promise(r=>setTimeout(r,120));
+    }
+    const r=await spCmd('photo',{pid,n,order,name:spEl('spPhName').value.trim()},60000);
+    spEl('spPhName').value=''; spMsg('spSelMsg','Photo saved: '+r.file,'ok');
+  }catch(err){ spMsg('spSelMsg',err.message||String(err),'err'); }
+  finally{ b.disabled=false; b.innerHTML='&#128241; Take photo'; }
 });
 spEl('spPack').addEventListener('click',()=>{
   if(!spSel) return;
