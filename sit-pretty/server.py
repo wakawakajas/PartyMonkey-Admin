@@ -846,7 +846,7 @@ def _run_claude_once(fname, model):
             rc = p.wait()
         tail = open(out_p, encoding="utf8", errors="replace").read()[-3000:]
         JOB_CACHE[0] = 0
-        if "Not logged in" in tail or "/login" in tail:
+        if any(s in tail for s in ("Not logged in", "/login", "Failed to authenticate", "auth login", "setup-token")):
             AUTO["state"] = "signin"
             log("Claude Code is not signed in on this PC, so the hourly task will make the video. "
                 "Sign in once: open a terminal, run claude, type /login")
