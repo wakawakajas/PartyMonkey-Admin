@@ -15198,11 +15198,29 @@ function pcNlAfterDraw(page,n){
 // pictures following what is on them) - the first 40 sheets.
 function nlThumbPics(box,draw){
   clearTimeout(box._picT);
+  const run=box._picRun=(box._picRun||0)+1;
   box._picT=setTimeout(()=>{
     const cvs=[...box.querySelectorAll('.gtnl-th canvas')].slice(0,40);
-    const keepPass=typeof gtPass!=='undefined'?gtPass:undefined;
-    cvs.forEach((cv,i)=>{ try{ draw(cv,i); }catch(e){} });
-    try{ if(keepPass!==undefined) gtPass=keepPass; }catch(e){}
+    // All forty in one go held the page for most of a second on every redraw
+    // of a big sheet (2026-12-15): the ones in view are drawn first, then the
+    // rest, a few at a time so the page still answers in between. A newer
+    // round stops this one; an export / batch swap borrowing the sheet holds it.
+    const r=box.getBoundingClientRect();
+    const seen=cv=>{ const b=cv.getBoundingClientRect();
+      return b.width>0&&b.right>=r.left&&b.left<=r.right&&b.bottom>=r.top&&b.top<=r.bottom?1:0; };
+    const order=cvs.map((cv,i)=>({cv,i,v:seen(cv)})).sort((a,b)=>b.v-a.v||a.i-b.i);
+    let k=0;
+    const step=()=>{
+      if(run!==box._picRun) return;
+      // held while an export or a batch swap has the sheet, then carried on
+      try{ if((typeof gtExportBusy!=='undefined'&&gtExportBusy)||(typeof mcGtSwapping!=='undefined'&&mcGtSwapping>0)){ setTimeout(step,500); return; } }catch(e){}
+      const keepPass=typeof gtPass!=='undefined'?gtPass:undefined;
+      const t=performance.now();
+      while(k<order.length&&(k===0||performance.now()-t<30)){ const {cv,i}=order[k++]; try{ draw(cv,i); }catch(e){} }
+      try{ if(keepPass!==undefined) gtPass=keepPass; }catch(e){}
+      if(k<order.length) setTimeout(step,0);
+    };
+    step();
   },350);
 }
 // The magnifier on the new-layout sheets: the button or Space turns it on and
@@ -40744,6 +40762,10 @@ let gtBaseImg=null;                // the sheet's base layer, printed over the t
 // what is saved.
 let gtSlotsBase=gtSheet.slots;
 let gtNestCache=null;              // {sig,plan}
+// Fit with Cutline Shape for one save only (gtFitAsk): while above 0 every
+// nested sheet is packed by its cut lines with Rotate on, whatever the sheet is
+// set to - the sheet's own settings are not touched, so nothing of it is saved.
+let gtFitForExport=0;
 let gtNestHand=null;               // nested sheets arranged by hand: {sig,pages:[[{i,slot}]]} (gtNestHandKeep)
 Object.defineProperty(gtSheet,'slots',{configurable:true,enumerable:true,
   get(){ const e=gtNestEntry(); return e?e.slots:gtSlotsBase; },
@@ -41134,7 +41156,8 @@ function gtCutTake(d){
   clearTimeout(gtCutRedrawT);
   gtCutRedrawT=setTimeout(()=>{
     try{
-      gtDraw();
+      // with the pictures still coming in, one redraw once they stop (gtLoadRedraw)
+      gtLoadRedraw();
       const scr=document.getElementById('giftTagDesignScreen');
       if(gtCurrentDesign&&scr&&scr.style.display!=='none'){ gtArtWriteInputs(); gtDrawDesign(); }
     }catch(e){}
@@ -42586,11 +42609,62 @@ function gtImgRedrawSoon(){
       ||(document.activeElement&&list.contains(document.activeElement)
          &&/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)));
     if(busy){ gtImgTimer=setTimeout(()=>{ gtImgTimer=0; gtImgRedrawSoon(); },1500); return; }
-    try{ gtRenderOrder(); gtDraw(); }catch(e){}
+    gtLoadRedraw(true);
     if(currentScreen==='tool-gift-tag'||currentScreen==='tool-gift-tag-design')
       try{ gtRefreshLibraryUi(); }catch(e){}
   },300);
 }
+// Pictures, cutting files and fonts come in one after another behind a big
+// batch - a hundred SKUs added from the SKU tab - and each of them redrew the
+// sheet, which packed every tag again: with Fit with Cutline Shape on that is
+// seconds each time, over and over, on a page nobody was even looking at, and
+// the SKU tab froze under it (2026-12-15). Now the sheet waits for the loading
+// to stop (drawn at most every 2.5 s meanwhile, so it still fills in), and is
+// not drawn at all while it is off screen: once, when it comes back into view.
+let gtLoadT=0, gtLoadSince=0, gtLoadOrder=false, gtLoadDirty=false, gtLoadDirtyOrder=false;
+// either side counts: with Back alone on show the front's canvas is hidden
+function gtSheetShown(){
+  return ['gtCanvas','gtCanvasBack'].some(id=>{ const c=document.getElementById(id); return !!(c&&c.getClientRects().length); });
+}
+function gtLoadRedraw(order){
+  if(order) gtLoadOrder=true;
+  if(!gtLoadSince) gtLoadSince=Date.now();
+  // pushed back by each arrival, but never past 2.5 s from the first: pictures
+  // landing every 300 ms kept putting it off and the sheet never filled in
+  if(gtLoadT&&Date.now()-gtLoadSince>=2500) return;
+  clearTimeout(gtLoadT);
+  gtLoadT=setTimeout(gtLoadRedrawRun,400);
+}
+function gtLoadRedrawRun(){
+  gtLoadT=0;
+  const busy=gtImgActive>0||gtImgQueue.length>0||(typeof gtWordsFaceWait!=='undefined'&&gtWordsFaceWait.size>0);
+  if(busy&&Date.now()-gtLoadSince<2500){ gtLoadT=setTimeout(gtLoadRedrawRun,400); return; }
+  gtLoadSince=0;
+  const order=gtLoadOrder; gtLoadOrder=false;
+  if(!gtSheetShown()){
+    gtLoadDirty=true;
+    // the order list on show without the sheet (its own tab on a narrow
+    // window) still takes its pictures as they come
+    const l=document.getElementById('gtOrderList');
+    if(order&&l&&l.getClientRects().length){ try{ gtRenderOrder(); }catch(e){} }
+    else if(order) gtLoadDirtyOrder=true;
+    return;
+  }
+  try{ if(order) gtRenderOrder(); gtDraw(); }catch(e){}
+}
+// a sheet skipped while it was off screen is drawn as it comes back
+function gtLoadShowCatchUp(){
+  if(!gtLoadDirty||!gtSheetShown()) return;
+  const order=gtLoadDirtyOrder; gtLoadDirty=false; gtLoadDirtyOrder=false;
+  // not rebuilt under an open dropdown or a box being typed in (as gtImgRedrawSoon)
+  const list=document.getElementById('gtOrderList');
+  const busy=list&&(list.querySelector('.combo-panel.open')
+    ||(document.activeElement&&list.contains(document.activeElement)
+       &&/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)));
+  try{ if(order&&!busy) gtRenderOrder(); gtDraw(); }catch(e){}
+}
+try{ const io=new IntersectionObserver(es=>{ if(es.some(e=>e.isIntersecting)) gtLoadShowCatchUp(); });
+  ['gtCanvas','gtCanvasBack'].forEach(id=>{ const c=document.getElementById(id); if(c) io.observe(c); }); }catch(e){}
 // Fonts the same way: 649 of them were loaded one after another before the
 // page could open. A face is loaded the first time text is drawn in it
 // (gtFamily asks), the ones an order uses are loaded before the page opens, and
@@ -44657,7 +44731,7 @@ async function gtNlNamesFile(card){
   });
   // the middle column changes size when a panel opens or the pop-up takes room
   if(window.ResizeObserver){ let q=null; const ro=new ResizeObserver(()=>{ if(!gtNlOn) return; gtNlFit(); clearTimeout(q);
-    q=setTimeout(()=>{ try{ gtDraw(); }catch(e){} },120); });
+    q=setTimeout(()=>{ try{ if(gtSheetShown()) gtDraw(); else gtLoadDirty=true; }catch(e){} },120); });
     ro.observe(document.getElementById('gtNlSheet')); ro.observe(document.getElementById('gtNlStage')); }
   // the page scrolling under it moves where the pop-up belongs
   window.addEventListener('scroll',()=>{ if(gtNlOn) gtNlFit(); },{passive:true});
@@ -45671,7 +45745,7 @@ function gtNestCutLayout(path){
       const had=gtShapeSlots.get(path);
       let lay=had&&had.layout||null;
       if(!lay){ const f=await gtShapeFile(path); if(f) lay=gtBuildLayout(await f.text()); }
-      if(lay){ gtNestCutCache().set(path,lay); gtNestCache=null; try{ gtDraw(); }catch(e){} }
+      if(lay){ gtNestCutCache().set(path,lay); gtNestCache=null; gtLoadRedraw(); }
     }catch(e){}
   })();
   return null;
@@ -46317,7 +46391,7 @@ function gtWordsCut(d,line){
     const job=gtFontLoad(id);
     if(!gtFontJobs.has(id)) return 1;
     if(!gtWordsFaceWait.has(id)){ gtWordsFaceWait.add(id);
-      job.then(()=>{ gtWordsFaceWait.delete(id); gtNestCache=null; try{ gtDraw(); }catch(e){} }); }
+      job.then(()=>{ gtWordsFaceWait.delete(id); gtNestCache=null; gtLoadRedraw(); }); }
     return 0; };
   const said=fields.map(f=>{ const v=gtVal(line,f);
     return String(v.text||'').trim()?[f.id,v.text,v.font,faceIn(v.font),v.size,v.rot,v.curve,v.dx,v.dy,v.bw,v.bh,v.ow,v.align,v.lh,f.x,f.y,f.w,f.h]:null; })
@@ -48036,7 +48110,8 @@ function gtNestWorkerGet(slot){
       // export's sheets half way through it.
       if(gtNestCache&&gtNestCache.sig===(j.planSig||j.sig)){
         gtNestCache=null;
-        try{ gtDraw(); gtNestSync(); }catch(err){}
+        // off screen (the SKU tab in front) it is drawn when it is next shown
+        try{ if(gtSheetShown()) gtDraw(); else gtLoadDirty=true; gtNestSync(); }catch(err){}
         // and the batch's views of it - the summary's sheet and the made pop-up
         try{ if(typeof mcSummaryOpen==='function'&&mcSummaryOpen()) mcSumStageDraw(); }catch(err){}
         try{ const ms=document.getElementById('mcMadeSheet');
@@ -48651,7 +48726,8 @@ function gtNeatPattern(rl,w,h,n,Wl,Hl,bl,rotate){
   return best&&isFinite(bc)?{...best,cell,cost:bc}:null;
 }
 function gtNestPlan(){
-  const S=gtSheet, q=gtQueue();
+  const S=gtFitForExport>0&&gtSheet.nestOn&&!gtSheet.nestReal
+    ?Object.assign(Object.create(gtSheet),{nestReal:true,nestRotate:true}):gtSheet, q=gtQueue();
   if(!q.length) return [];
   const n=v=>Math.max(0,Number(v)||0), sg=v=>Number(v)||0;
   const gx=sg(S.gap), gy=S.gapY==null||S.gapY===''?gx:sg(S.gapY), [mx,my]=gtMarginXY();
@@ -51160,6 +51236,8 @@ function gtDrawSoon(){ clearTimeout(gtDrawSoonT); gtDrawSoonT=setTimeout(()=>{ g
 let gtFixingShape=false;
 function gtDraw(){
   if(gtDrawSoonT){ clearTimeout(gtDrawSoonT); gtDrawSoonT=null; }
+  // drawn where it can be seen: nothing is owed for later (gtLoadShowCatchUp)
+  try{ if(gtLoadDirty&&gtSheetShown()) gtLoadDirty=false; }catch(e){}
   if(gtNlOn) setTimeout(()=>{ gtNlPull(); gtNlAfterDraw(); },0);
   // the base picture's dots can turn up after the boxes were written
   try{ gtMarginUiSync(); }catch(e){}
@@ -52320,6 +52398,7 @@ function gtAskAge(line){
   fields.forEach(f=>{ (line.vals[f.id]||(line.vals[f.id]={})).text=age; });
 }
 function gtRenderOrder(){
+  try{ gtLoadDirtyOrder=false; }catch(e){}
   if(!gtOrder.length) gtJobBack=null;        // the job's back went with its order
   gtWorkSaveSoon();                          // kept through a refresh
   // the preset backs, read off the folder in the background: the list is
@@ -57871,8 +57950,24 @@ async function gtExport(print){
   gtExportBusy=true; btn.disabled=true; pbtn.disabled=true;
   const S=gtSheet;
   const wasShape=S.layoutFile, wasPage=gtPage;
-  let swapped=false, held=false;
+  let swapped=false, held=false, fitWas=null;
   try{
+    // Fit with Cutline Shape is left off while a big sheet is put together (it
+    // packs every tag again by its outline on every change) and asked for here.
+    // Fitted for this save only (gtFitForExport): the sheet stays as it is set,
+    // quick to work on (2026-12-15).
+    if(S.nestOn&&!gtLayout&&!S.nestReal&&gtQueue().length){
+      const a=await gtFitAsk({rotOff:S.nestRotate===false});
+      if(!a){ showMsg(out,'Not saved.',false); return; }
+      if(a==='fit'){
+        // the thumb drive is asked now, while the press on Fit still counts as
+        // a tap: fitting a big sheet takes longer than the browser waits
+        if(S.pltOn!==false) try{ await gtThumbReady(true); }catch(e){}
+        fitWas=true; gtFitForExport++;
+        gtNestCache=null; gtPage=0; try{ gtPickOnly(null); gtDraw(); }catch(e){}
+        showMsg(out,'Fitting the tags by their cut lines…',true);
+      }
+    }
     // counted and planned with every shape's own placeholders, as the cuts are
     try{ await gtShapesInHand(); await gtSetsReady(); gtDraw(); }catch(e){}
     const pages=gtPageCount();
@@ -57966,6 +58061,7 @@ async function gtExport(print){
     showMsg(out,`✓ ${filename}${backName?' + '+backName:''} — ${pages} sheet(s)`
       +(sv&&sv.skipped?' · cut files not saved (preview closed)':sv?` · ${sv.names.join(', ')} ${sv.all?'on '+escapeHtml(sv.drive):sv.drive?'(some on '+escapeHtml(sv.drive)+', the rest in Downloads)':'in Downloads — no thumb drive'}`:'')
       +(placed?` · ${placed} tag(s) went in as their own PDF, colours untouched`:'')
+      +(fitWas?' · fitted by cut lines for this save (the sheet on screen is back to boxes)':'')
       +(noCut.length?` - NO cut file for sheet ${noCut.join(', ')} (it could not be made) - open the cut file preview to save it`:''),!noCut.length);
     if(print) await fieryQueue(session,dir,backName?[filename,backName]:[filename],ans,['gtExportMsg']);
   }catch(err){
@@ -57975,8 +58071,61 @@ async function gtExport(print){
     if(swapped) await gtExportRestore(wasShape,wasPage);
     if(gtNoFrozen!=null){ gtNoThaw(); try{ gtQrSync(); gtDraw(); }catch(e){} }
     if(held) printArtExportRelease();
+    if(fitWas){
+      gtFitForExport=Math.max(0,gtFitForExport-1);
+      gtNestCache=null; gtPage=0;
+      try{ gtPickOnly(null); gtRenderSlots(); gtDraw(); }catch(e){}
+    }
     gtExportBusy=false; btn.disabled=false; pbtn.disabled=false;
   }
+}
+// Fit before saving? 'fit', 'asis', or null when cancelled.
+// o.rotOff: Rotate is off too. o.papers: a batch's gift tag papers with Fit off.
+function gtFitAsk(o){
+  o=o||{};
+  // a box still open (a second press) is answered Cancel, never left hanging:
+  // whatever waits on it would hold its button for good
+  if(gtFitAsk.cur) gtFitAsk.cur(null);
+  const rotOff=!!o.rotOff, papers=o.papers||null;
+  const rotSay=papers&&rotOff?' Rotate is turned on for it as well.':'';
+  const say=papers&&!papers.length
+    ?'If Fit with Cutline Shape is off on a gift tag sheet in this download, its tags would go out packed as boxes. Fit them by their cut lines for this download? The sheets stay as they are.'
+    :papers
+    ?`Fit with Cutline Shape is off on the ${papers.map(escapeHtml).join(' and ')} gift tag sheet${papers.length===1?'':'s'}, so ${
+      papers.length===1?'its':'their'} tags would go out packed as boxes. Fit them by their cut lines for this download? The sheet${
+      papers.length===1?'':'s'} stay${papers.length===1?'s':''} as ${papers.length===1?'it is':'they are'}.${rotSay}`
+    :`Fit with Cutline Shape${rotOff?' and Rotate are':' is'} off, so the tags are packed as boxes. Fit them by their cut lines for this save to use less paper? The sheet stays as it is.`;
+  return new Promise(res=>{
+    const bg=document.createElement('div');
+    bg.id='gtFitAsk';
+    bg.style.cssText='position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;';
+    bg.innerHTML=`<div role="dialog" aria-modal="true" aria-labelledby="gtFitAskT" style="background:var(--card);color:var(--ink);border:1px solid var(--border);border-radius:14px;padding:18px 20px;max-width:430px;width:calc(100% - 40px);box-shadow:0 12px 40px rgba(0,0,0,.5);font-size:14px;line-height:1.45;">
+      <b id="gtFitAskT" style="display:block;font-size:16px;margin-bottom:6px;">${papers?'Fit before downloading?':'Fit before saving?'}</b>
+      <div>${say}</div>
+      <div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:14px;">
+        <button type="button" class="btn-outline" data-fit-a="">Cancel</button>
+        <button type="button" class="btn-outline" data-fit-a="asis">${papers?'Download as is':'Save as is'}</button>
+        <button type="button" class="btn-primary" data-fit-a="fit">${papers?'Fit &amp; download':'Fit &amp; save'}</button></div></div>`;
+    // Keys stay in the box: the sheet's own shortcuts (Delete on a tapped
+    // placeholder, Ctrl+Z, Space for the hand - which blurred the button) must
+    // not reach the page under it. Escape cancels, Tab goes round its buttons,
+    // Enter and Space press the one in focus.
+    const key=e=>{
+      e.stopPropagation();
+      if(e.key==='Escape'){ e.preventDefault(); done(null); return; }
+      const bs=[...bg.querySelectorAll('[data-fit-a]')], at=bs.indexOf(document.activeElement);
+      if(e.key==='Tab'){ e.preventDefault(); bs[(at<0?0:at+(e.shiftKey?bs.length-1:1))%bs.length].focus(); return; }
+      if((e.key==='Enter'||e.key===' ')&&at>=0){ e.preventDefault(); done(bs[at].dataset.fitA); return; }
+    };
+    const done=a=>{ if(gtFitAsk.cur===done) gtFitAsk.cur=null;
+      window.removeEventListener('keydown',key,true); bg.remove(); res(a||null); };
+    gtFitAsk.cur=done;
+    bg.addEventListener('click',e=>{ const b=e.target.closest('[data-fit-a]');
+      if(b) done(b.dataset.fitA); else if(e.target===bg) done(null); });
+    window.addEventListener('keydown',key,true);
+    document.body.appendChild(bg);
+    setTimeout(()=>{ const f=bg.querySelector('[data-fit-a="fit"]'); if(f) f.focus(); },0);
+  });
 }
 async function gtExportRestore(wasShape,wasPage){
   try{ if(gtSheet.layoutFile!==wasShape) await gtShowShape(wasShape); }catch(e){}
@@ -64339,11 +64488,74 @@ async function mcPlanEdit(i){
     showMsg(msg,'Could not open that one: '+((err&&err.message)||'unknown error'),false);
   }finally{ mcPlanDrawing=false; if(mcPlan.length) mcRenderPlan(); }
 }
+// ---------- Fit with Cutline Shape, asked for at the download ----------
+// A gift tag sheet left with Fit off (quick to put together) went out of the
+// batch packed as boxes with nothing said. Each download and print here asks
+// first when one of its gift tag files is on a paper whose sheet has Fit off,
+// and fits it for that run only (gtFitForExport) - asked before the folder is,
+// so the press on Fit is the tap the folder needs (2026-12-15).
+// A page's sheets are read where they are known: the page on screen's, or the
+// other page's as it was left (gtLibKept); a page not seen this visit is not
+// asked about. The gift tag page not opened at all since the app was loaded,
+// nothing can be told, and it is asked all the same, in general.
+// {papers:[finishes with Fit off], unknown:true when nothing could be told}
+// want: [{fin,mode}] - each gift tag file's paper and page.
+// {papers:[finishes with Fit off], unknown, rotOff: one of them has Rotate off}
+function mcGtFitOff(want){
+  const none={papers:[],unknown:false,rotOff:false};
+  try{
+    want=(want||[]).filter(w=>w&&w.fin);
+    if(!want.length) return none;
+    if(typeof gtSheet==='undefined'||!gtLoaded) return {papers:[],unknown:true,rotOff:false};
+    const papers=new Set(); let rotOff=false;
+    want.forEach(({fin,mode})=>{
+      const live=!mode||mode===gtMode;
+      const sh=live?gtSheet:(gtLibKept[mode]&&gtLibKept[mode].sheet);
+      if(!sh) return;
+      const own=sh.finishOf||sh.backFinish||(live?gtFinish:null);
+      // a paper never set up is set up from the sheet on screen (gtFinishFollow)
+      const c=fin===own?sh:((sh.byFinish||{})[fin]||sh);
+      // a sheet cut to a cutting file's layout is not nested at all
+      const laid=live&&c===sh?!!gtLayout:!!c.layoutFile;
+      if(c.nestOn&&!laid&&!c.nestReal){ papers.add(fin); if(c.nestRotate===false) rotOff=true; }
+    });
+    return {papers:[...papers],unknown:false,rotOff};
+  }catch(e){ return none; }
+}
+// the papers and pages of plan entries / batch lines, for mcGtFitOff
+const mcGtFitWantPlan=list=>(list||[]).filter(e=>e&&e.tile==='giftTag'&&e.meta&&e.meta.finish)
+  .map(e=>({fin:e.meta.finish,mode:e.meta.mode||''}));
+const mcGtFitWantLines=list=>(list||[]).filter(it=>it&&it.tile==='giftTag')
+  .map(it=>({fin:mcGtFinishOf(it),mode:mcLinePage(it)||''}));
+// drawOk: the run waits for a proof or count being drawn instead of stopping
+// (Download All / one line), so it is asked about all the same
+async function mcGtFitWrap(off,run,o){
+  o=o||{};
+  if(mcBusy||(!o.drawOk&&typeof mcPlanDrawing!=='undefined'&&mcPlanDrawing)||!(off.papers.length||off.unknown)) return run();
+  const a=await gtFitAsk({papers:off.papers,rotOff:off.rotOff});
+  if(!a) return;
+  if(a==='asis') return run();
+  // The Ready to download list's sheet counts are of the sheets as they are set
+  // (boxes): whatever this run counts fitted is its own, not left on the list.
+  const keep=(typeof mcPlan!=='undefined'?mcPlan:[]).filter(e=>e&&e.tile==='giftTag').map(e=>[e,e.sheets]);
+  gtFitForExport++; gtNestCache=null;
+  try{ return await run(); }
+  finally{
+    gtFitForExport=Math.max(0,gtFitForExport-1); gtNestCache=null;
+    keep.forEach(([e,n])=>{ if(n===undefined) delete e.sheets; else e.sheets=n; });
+    try{ const ps=document.getElementById('mcPlanSheet');
+      if(ps&&ps.classList.contains('open')&&!mcBusy) mcRenderPlan(); }catch(e){}
+    try{ if(gtSheetShown()) gtDraw(); else gtLoadDirty=true; }catch(e){}
+  }
+}
 // The ticked ones, in the order the plan lists them. One folder prompt and one
 // borrow of the builder for the lot rather than one of each per file — which is
 // also what stops the layout being torn down and rebuilt between two sheets
 // that share a template.
 async function mcDownloadPlanSel(){
+  return mcGtFitWrap(mcGtFitOff(mcGtFitWantPlan([...mcPlanSel].map(i=>mcPlan[i]))),mcDownloadPlanSelRun);
+}
+async function mcDownloadPlanSelRun(){
   const idx=[...mcPlanSel].sort((a,b)=>a-b).filter(i=>mcPlan[i]);
   if(!idx.length||mcBusy||mcPlanDrawing) return;
   const msg=document.getElementById('mcPlanMsg');
@@ -64385,6 +64597,9 @@ document.getElementById('mcPlanSelAll').addEventListener('click',()=>{
   mcRenderPlan();
 });
 async function mcDownloadPlanEntry(i){
+  return mcGtFitWrap(mcGtFitOff(mcGtFitWantPlan([mcPlan[i]])),()=>mcDownloadPlanEntryRun(i));
+}
+async function mcDownloadPlanEntryRun(i){
   const e=mcPlan[i]; if(!e||mcBusy||mcPlanDrawing) return;
   const msg=document.getElementById('mcPlanMsg');
   mcBusy=true; mcSyncBatchButtons(); mcRenderPlan();   // before the picker: one run at a time
@@ -64650,6 +64865,9 @@ async function fieryAsk(entries,count,counts){
 // ⬇ can fall back to Downloads: the shop PC reads the file out of the Working
 // Folder, and one that went to this browser's Downloads never gets there.
 async function mcFieryPrint(idx){
+  return mcGtFitWrap(mcGtFitOff(mcGtFitWantPlan((idx||[]).map(i=>mcPlan[i]))),()=>mcFieryPrintRun(idx));
+}
+async function mcFieryPrintRun(idx){
   idx=idx.filter(i=>mcPlan[i]);
   if(!idx.length||mcBusy||mcPlanDrawing) return;
   const msg=document.getElementById('mcPlanMsg');
@@ -64657,8 +64875,12 @@ async function mcFieryPrint(idx){
   // the files sent are named with the time (see printStamped); the plan's own
   // names, which ⬇ saves under, stay as they are
   const stamp=printStamp();
-  const entries=idx.map(i=>({...mcPlan[i],name:printStamped(mcPlan[i].name,stamp)}));
-  const count=(idx.length===1&&idx[0]===mcPlanAt)?mcPlanPages:0;
+  // a gift tag file fitted for this run is counted afresh: the list's count and
+  // the proof's are of its sheet as set (boxes)
+  const fitted=e=>gtFitForExport>0&&e&&e.tile==='giftTag';
+  const entries=idx.map(i=>({...mcPlan[i],name:printStamped(mcPlan[i].name,stamp),
+    ...(fitted(mcPlan[i])?{sheets:undefined}:{})}));
+  const count=(idx.length===1&&idx[0]===mcPlanAt&&!fitted(mcPlan[idx[0]]))?mcPlanPages:0;
   // a count made for the copies is the plan's count too — found again by its
   // file name (and line), since the plan can be rebuilt while the dialog is
   // open, and written whenever the count finishes, Send or no Send
@@ -74231,6 +74453,10 @@ async function mcRenderLine(it,side){
 // reprint is the same artwork on the same cuts, not a second opinion about it.
 async function mcDownloadOne(id){
   const it=mcItem(id);
+  return mcGtFitWrap(mcGtFitOff(it&&mcReady(it)?mcGtFitWantLines([it]):[]),()=>mcDownloadOneRun(id),{drawOk:true});
+}
+async function mcDownloadOneRun(id){
+  const it=mcItem(id);
   const out=document.getElementById('mcBatchMsg');
   if(!it) return;
   // A greyed-out button that did nothing read as the download being broken.
@@ -74404,6 +74630,10 @@ async function mcExportPlan(){
 }
 document.getElementById('mcDownloadAllBtn').addEventListener('click',()=>mcDownloadAll());
 async function mcDownloadAll(){
+  // read off the lines themselves: the plan list is only as new as it was last opened
+  return mcGtFitWrap(mcGtFitOff(mcGtFitWantLines(mcItems.filter(mcReady))),mcDownloadAllRun,{drawOk:true});
+}
+async function mcDownloadAllRun(){
   const out=document.getElementById('mcBatchMsg');
   if(mcBusy) return;
   const ready=mcItems.filter(mcReady);
