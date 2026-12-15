@@ -41429,6 +41429,43 @@ async function gtWouldEmpty(man){
   return true;
 }
 let gtWouldEmptyWhat='';
+// Whether the save would write any design / font / sheet file the folder has
+// not got - the same files, by the same rules and the same look-up, as the
+// loop in gtSaveLibRun (a file found there is marked as there, as the loop
+// does). The folder is asked about many files at once rather than one by one:
+// each is a NAS round trip, and the hundreds of fonts and designs took near two
+// seconds in a row. Anything that cannot be settled says yes, and the save
+// runs in full.
+// The library files are just as they were last read or written here, this
+// computer's own among them (see gtSaveLibRun's nothing-to-write).
+async function gtLibUnchanged(){
+  try{
+    const sig=await gtLibSig(gtDir), own=await gtPcFile();
+    if(sig!==gtLibDiskText||!sig.split('|').some(x=>x.startsWith(own+':')&&!x.endsWith(':0'))) return false;
+    // and that file reads whole: one cut short by a sync is written clean again
+    const man=JSON.parse(await (await gtDirRead(gtDir,gtLibSub()+own)).text());
+    return !!man&&typeof man==='object';
+  }catch(e){ return false; }
+}
+async function gtSaveHasNewFiles(man){
+  try{
+    const listed=new Set();
+    (man.designs||[]).forEach(x=>{ if(x&&x.file) listed.add(x.file); if(x&&x.back&&x.back.file) listed.add(x.back.file); });
+    const seen=gtOnDiskOf(gtDir), ask=[];
+    for(const [file,blob] of gtAssets){
+      if(gtIsAdhoc(file)) continue;
+      if(/^designs\//i.test(file)&&GT_ART.test(file)&&!listed.has(file)) continue;
+      if(GT_LIVE_PATH.test(file)) continue;
+      if(blob&&blob.size===0) continue;
+      if(!seen.has(file)) ask.push(file);
+    }
+    for(let i=0;i<ask.length;i+=16){
+      const there=await Promise.all(ask.slice(i,i+16).map(f=>gtDirRead(gtDir,f).then(()=>true,()=>false)));
+      for(let k=0;k<there.length;k++){ if(!there[k]) return true; seen.add(ask[i+k]); }
+    }
+    return false;
+  }catch(e){ return true; }
+}
 // saves under way, however they were asked for (most call gtSaveLib straight)
 var gtSaveInFlight=0;
 // Every save says whether the library really reached its folder (or, with no
@@ -41472,6 +41509,21 @@ async function gtSaveLibRun(){
   // here — their work is taken in first, so this write does not put it back
   try{ await gtMergeFromDisk(); }catch(e){}
   const man=gtManifest();
+  // Nothing to write: the library on screen is exactly the one the folder holds
+  // (as last read or written here, colleagues' saves merged in just above).
+  // Die Cut asks for a save on every visit, and writing the same library again -
+  // reading the whole of it first to check nothing would be lost - held the
+  // page up for seconds every time it was left (2026-12-15). Any change at all
+  // (a design, a word, a sheet setting) is a difference here and is written.
+  // A listed design or font whose file is not in the folder (taken out by hand)
+  // is still written back below, as before - so then the save goes ahead. So it
+  // does when the library files are not just as last read or written here
+  // (this computer's own one gone, emptied, cut short, or one changed since),
+  // and when the folder is the wrong one, so its warning is still given.
+  if(gtDir&&gtLibBase&&gtLibDiskText&&JSON.stringify(gtShapeMan(man))===JSON.stringify(gtLibBase)
+    &&await gtDirOk(gtDir)&&await gtLibUnchanged()
+    &&!(gtMode!=='combo'&&await gtDirIsPiguRoot(gtDir))
+    &&!await gtSaveHasNewFiles(man)) return {ok:true};
   if(await gtWouldEmpty(man)){
     const m=document.getElementById('gtLibMsg');
     if(m) showMsg(m,`Not saving: this would take ${escapeHtml(gtWouldEmptyWhat)} off the `
