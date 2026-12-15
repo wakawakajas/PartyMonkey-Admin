@@ -41281,6 +41281,29 @@ async function gtDirRead(dir,path){
   const [target,name]=await gtDirAt(dir,path,false);
   return (await (await target.getFileHandle(name)).getFile());
 }
+// gtDirRead for many files at once: each folder on the way is looked up once
+// for the lot instead of once per file - every look-up is a NAS round trip,
+// and a library of hundreds of designs and fonts paid two of them per file
+// (2026-12-15). The same files come back. A look-up that fails is not kept:
+// the next file asks again, as each did on its own, so one hiccup on the NAS
+// does not cost a whole folder - and a file that will not read is tried once
+// more, as a file listed twice used to be read twice.
+function gtDirReader(dir){
+  const dirs=new Map();
+  const at=parts=>{
+    const k=parts.join('/');
+    if(!dirs.has(k)){
+      const p=(async()=>{ let h=dir; for(const s of parts) if(s) h=await h.getDirectoryHandle(s); return h; })();
+      dirs.set(k,p); p.catch(()=>{ if(dirs.get(k)===p) dirs.delete(k); });
+    }
+    return dirs.get(k);
+  };
+  const once=async path=>{
+    const parts=String(path).split('/'), name=parts.pop();
+    return await (await (await at(parts)).getFileHandle(name)).getFile();
+  };
+  return async path=>{ try{ return await once(path); }catch(e){ return await once(path); } };
+}
 // Design files already seen on a folder this session. Every save looked each
 // one up on the folder again (one NAS round trip per design, hundreds of them)
 // to find the few new ones, and Save crawled (2026-11-12).
@@ -42274,10 +42297,13 @@ async function gtLoadLibRead(){
       if(man.sheet){ files.push(man.sheet.layoutFile,man.sheet.baseFile,man.sheet.backFile); }
       // all at once, sixteen at a time: two thousand files read one by one
       // was most of the wait for the page to open
+      // and each file once: fonts are listed again and again on one file
+      // (gtDedupeLib keeps them), and each was read once for every entry
+      const want=[...new Set(files.filter(Boolean))], read=gtDirReader(gtDir);
       let at=0;
-      await gtPool(files.filter(Boolean),16,async f=>{
-        gtTrace(`reading the library files (${++at} of ${files.length})`);
-        try{ gtAssets.set(f,await gtDirRead(gtDir,f)); }catch(e){}
+      await gtPool(want,16,async f=>{
+        gtTrace(`reading the library files (${++at} of ${want.length})`);
+        try{ gtAssets.set(f,await read(f)); }catch(e){}
       });
     }
   }else{
@@ -55195,12 +55221,15 @@ async function gtComboLive(ask){
       man.sheet&&man.sheet.layoutFile,man.sheet&&man.sheet.baseFile,
       ...((man.sheet&&man.sheet.shapeSeen)||[]),...((man.sheet&&man.sheet.libSeen)||[])].filter(Boolean));
     const here=new Set(); let readAll=true;     // that page's files as they are now (gtComboRelink)
+    // the files the listing below hands over, read straight off it - looked up
+    // again by name, each was two more NAS round trips (2026-12-15)
+    const listedAt=new Map();
     for(const sub of ['designs','']){
       let dh=dir;
       if(sub){ try{ dh=await dir.getDirectoryHandle(sub); }catch(e){ readAll=false; continue; } }
       const found=[];
       try{ for await (const en of dh.values())
-        if(en.kind==='file'&&GT_ART.test(en.name)) found.push(en.name); }catch(e){ readAll=false; continue; }
+        if(en.kind==='file'&&GT_ART.test(en.name)){ found.push(en.name); listedAt.set((sub?sub+'/':'')+en.name,en); } }catch(e){ readAll=false; continue; }
       found.sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}));
       for(const nm of found){
         const path=(sub?sub+'/':'')+nm;
@@ -55217,10 +55246,15 @@ async function gtComboLive(ask){
           fields:[],bleed:gtNewBleed(),kind,live:kind}));
       }
     }
-    let at=0;
-    await gtPool(files,16,async([from,to])=>{
-      gtTrace(`reading ${GT_MODE_TITLE[kind]} (${++at} of ${files.length})`);
-      try{ gtAssets.set(to,await gtDirRead(dir,from)); }catch(e){}
+    let at=0; const read=gtDirReader(dir);
+    // each file once (a design and its back, or two designs, on one picture);
+    // two files that would land on one name are both still read, as before
+    const once=new Map(); files.forEach(p=>{ const k=p[0]+'\n'+p[1]; if(!once.has(k)) once.set(k,p); });
+    const todo=[...once.values()];
+    await gtPool(todo,16,async([from,to])=>{
+      gtTrace(`reading ${GT_MODE_TITLE[kind]} (${++at} of ${todo.length})`);
+      const h=listedAt.get(from);
+      try{ gtAssets.set(to,h?await h.getFile().catch(()=>read(from)):await read(from)); }catch(e){}
     });
     made.forEach(d=>{ gtLiveSnap.set(d.id,gtLiveLook(d)); gtLib.designs.push(d); });
     // each file's fingerprint while it is in hand, and a file renamed in that
