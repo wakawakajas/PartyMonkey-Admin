@@ -40777,7 +40777,16 @@ const gtDesign=id=>gtLib.designs.find(d=>d.id===id)||(gtSetPieceById&&gtSetPiece
 // on Die Cut, the designs of the page picked over the list (gtComboKind)
 const gtDesignsInView=()=>gtMode==='combo'&&gtComboKind
   ?gtLib.designs.filter(d=>d.kind===gtComboKind):gtLib.designs;
-const gtFont=id=>gtLib.fonts.find(f=>f.id===id)||null;
+// An id folded into another entry for the very same face is still found,
+// through that entry's alias list, and an entry's alias list is kept when the
+// library is written (gtFontMan). Nothing folds fonts yet: this is here first so
+// that every computer can read a folded library before any computer writes one
+// - one that could not would lose the folded fonts (2026-12-15). The duplicate
+// font entries (700 files, 2,765 entries) can be folded once all have it.
+const gtFont=id=>gtLib.fonts.find(f=>f.id===id)
+  ||(id?gtLib.fonts.find(f=>Array.isArray(f.alias)&&f.alias.includes(id)):null)||null;
+// a font entry as the library file holds it, its folded ids with it
+const gtFontMan=f=>({id:f.id,name:f.name,file:f.file,...(Array.isArray(f.alias)&&f.alias.length?{alias:[...f.alias]}:{})});
 // The fonts to offer: one entry for each file. Two entries can share a file
 // (gtRepointFonts) and are one face - the second stays only so words set in it
 // keep their font. sel is the one picked, which is shown as its file's entry.
@@ -41236,7 +41245,7 @@ function gtManifest(){
   try{ runNo={runNo:gtNoNow()}; }catch(e){}
   return {version:2,sheet:{...gtSheet,slots:gtSlotsBase,...runNo},
     designs:own.filter(d=>!d.adhoc&&!d.mcLent).map(d=>gtManDesign({...d,trace:gtTraceKept(d),art:gtArtKept(d),pieceEdit:gtPieceEditOf(d)})),
-    fonts:gtLib.fonts.filter(f=>!f.mcLent).map(f=>({id:f.id,name:f.name,file:f.file})),
+    fonts:gtLib.fonts.filter(f=>!f.mcLent).map(gtFontMan),
     texts:gtLib.texts.map(gtPhraseKept),
     // the words set on Pigu-folder designs — see gtPiguFields. Kept only in
     // one browser, a design a colleague put words on came up bare on every
@@ -41656,7 +41665,7 @@ function gtShapeMan(man){
   man=man||{};
   return {sheet:JSON.parse(JSON.stringify(man.sheet||{})),
     designs:(man.designs||[]).map(x=>gtManDesign(gtNormalizeDesign(x))),
-    fonts:(man.fonts||[]).map(f=>({id:f.id,name:f.name,file:f.file})),
+    fonts:(man.fonts||[]).map(gtFontMan),
     texts:(man.texts||[]).map(gtPhraseKept),
     piguFields:JSON.parse(JSON.stringify(man.piguFields||{}))};
 }
@@ -42883,10 +42892,17 @@ const GT_CUT=/\.svg$/i;
 // side by side both decided the same file was new — which is how the library
 // filled with the same artwork twice over.
 let gtScanning=null;
+let gtScanningFor='';
 async function gtScanFolder(){
-  if(gtScanning) return gtScanning;
-  gtScanning=gtScanRun().finally(()=>{ gtScanning=null; });
-  return gtScanning;
+  // the library a look is for: one still running for a page since left stops
+  // (gtScanRun) - this page waits for it and then looks for itself
+  const key=gtHydrateGen+'|'+gtMode;
+  if(gtScanning&&gtScanningFor===key) return gtScanning;
+  const prev=gtScanning;
+  const p=(async()=>{ if(prev) await prev.catch(()=>0); return gtScanRun(); })()
+    .finally(()=>{ if(gtScanning===p) gtScanning=null; });
+  gtScanning=p; gtScanningFor=key;
+  return p;
 }
 // The library keeps to the folder: artwork in designs/ is a design and a face
 // in fonts/ is a font, without being asked for. A file is taken on once — a
@@ -42894,6 +42910,14 @@ async function gtScanFolder(){
 // stays out, so nothing arrives twice and nothing comes back uninvited.
 async function gtScanRun(){
   if(!gtDir||!await gtDirOk(gtDir)) return 0;
+  // The library this look started on. The folder is read for seconds, and a
+  // page changed over (or read again) meanwhile is another library: what was
+  // found here was taken into that one as new - every font of the folder added
+  // again on every visit - and files missing from this folder were dropped
+  // from that one. A look whose library has gone stops, and takes nothing.
+  const gen=gtHydrateGen, dir=gtDir, mode=gtMode;
+  const moved=()=>gen!==gtHydrateGen||dir!==gtDir||mode!==gtMode||gtModeSwitching;
+  if(moved()) return 0;
   if(!Array.isArray(gtSheet.libSeen)) gtSheet.libSeen=[];
   const known=new Set([...gtLib.designs.map(d=>d.file),...gtLib.fonts.map(f=>f.file),
     gtSheet.layoutFile,gtSheet.baseFile,
@@ -42913,6 +42937,7 @@ async function gtScanRun(){
   // folder with nothing in it
   const present=new Set(); const listed={designs:false,root:false}; const fresh=[];
   for(const [folder,wanted,take] of jobs){
+    if(moved()) return 0;
     let dh=gtDir;
     if(folder){ try{ dh=await gtDir.getDirectoryHandle(folder); }catch(e){ continue; } }
     const found=[];
@@ -42930,14 +42955,22 @@ async function gtScanRun(){
           if(d){ try{ d.fp=gtFpOf(await entry.getFile()); if(d.fp) added=Math.max(added,1); }catch(e){} } }
         continue;
       }
-      let file; try{ file=await entry.getFile(); gtAssets.set(path,file); }catch(e){ continue; }
+      let file; try{ file=await entry.getFile(); }catch(e){ continue; }
+      if(moved()) return 0;
+      // and against the library as it is now: a colleague's save taken in
+      // meanwhile may have brought this very file
+      if(gtLib.designs.some(d=>d.file===path)||gtLib.fonts.some(f=>f.file===path)
+        ||(gtSheet.libSeen||[]).includes(path)){ known.add(path); continue; }
+      gtAssets.set(path,file);
       take(entry.name.replace(/\.[^.]+$/,''),path);
       if(wanted===GT_ART){ const d=gtLib.designs[gtLib.designs.length-1]; d.fp=gtFpOf(file); fresh.push(d); }
       known.add(path); added++;
     }
   }
+  if(moved()) return 0;
   added+=await gtScanShape(known);
   await Promise.all([gtShapeList(),gtLibList()]);
+  if(moved()) return 0;
   if(gtDedupeLib()) added=Math.max(added,1);
   if(listed.designs&&listed.root&&present.size&&gtRelinkMoved(present,fresh)) added=Math.max(added,1);
   if(listed.designs&&listed.root&&present.size) added+=gtDropMissing(present);
@@ -55163,7 +55196,10 @@ async function gtComboLive(ask){
     let man=null;
     try{ man=(await gtReadAll(dir)).man; }catch(e){}
     if(!man){ notes.push(GT_MODE_TITLE[kind]+': no library'); continue; }
-    (man.fonts||[]).forEach(f=>{ if(f&&f.id) gtLiveFontName.set(f.id,gtFontKeys(f)); });
+    // and the ids folded into one entry there (see gtFont): words set in them
+    // are the same face
+    (man.fonts||[]).forEach(f=>{ if(f&&f.id){ const k=gtFontKeys(f); gtLiveFontName.set(f.id,k);
+      if(Array.isArray(f.alias)) f.alias.forEach(a=>gtLiveFontName.set(a,k)); } });
     const fontOf=id=>{ if(!id) return id; for(const n of gtLiveFontName.get(id)||[]){ const m=fontByName.get(n); if(m) return m; } return id; };
     const fixFields=list=>(list||[]).map(f=>({...f,font:fontOf(f.font)}));
     const files=[], made=[];
@@ -75424,9 +75460,12 @@ async function mcGtBorrow(lines,guest){
     (d.fields||[]).forEach(f=>{ if(f&&f.font) fontIds.add(f.font); });
   }
   for(const f of man.fonts||[]){
-    if(!fontIds.has(f.id)||gtFont(f.id)) continue;
+    // wanted by its own id or by one folded into it (see gtFont); never a
+    // second entry for an id this page has already
+    const need=[f.id,...(Array.isArray(f.alias)?f.alias:[])].filter(x=>fontIds.has(x));
+    if(!need.length||gtFont(f.id)||need.every(x=>gtFont(x))) continue;
     const file=await take(f.file); if(!file) continue;
-    const ff={id:f.id,name:f.name,file,mcLent:true};
+    const ff={id:f.id,name:f.name,file,mcLent:true,...(Array.isArray(f.alias)&&f.alias.length?{alias:[...f.alias]}:{})};
     gtLib.fonts.push(ff); lent.fonts.push(ff);
   }
   if(lent.designs.some(d=>d.back)) await gtHydrateBacks().catch(()=>{});
