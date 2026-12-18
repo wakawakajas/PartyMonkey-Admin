@@ -9725,6 +9725,8 @@ body.lt:not(.dk) .fpk-it.on{background:#E6E1FD;}
             <button type="button" class="chip chip-state" data-gtbm="content" title="Fills the bleed with texture taken from the artwork.">Content-aware</button>
             <button type="button" class="chip chip-state" data-gtbm="ai" title="AI paints in what would be past the edge (downloads about 200 MB once).">AI fill</button>
           </div>
+          <label class="field gt-inline" style="margin-top:9px;" title="Pixels shaved off the artwork's edge before its bleed is made - for a thin white or dirty rim. On a shape cut out of see-through, its rim. The sheet's, for every design."><span>Trim edge first (px)</span>
+            <input type="number" step="1" min="0" max="50" id="gtDesignTrimPx" value="0"/></label>
           <div id="gtDesignBleedFillMsg"></div>
           <details class="gt-why"><summary>What each style does</summary>
             <p class="hint">Off the sheet's own figure unless this design needs its own — artwork that already carries a margin, or a border that has to sit exactly where it was drawn.</p>
@@ -36221,7 +36223,10 @@ function printExportPixels(){
   const px=m=>m==='mirror'||m==='offset'||m==='scale'||m==='content'||m==='ai';
   try{
     // either builder: Magic Create lends one without its page being up
-    let gt=false; try{ gt=px(gtSheet.bleedMode)||!!gtSheet.invertArt; }catch(e){}
+    let gt=false; try{ gt=px(gtSheet.bleedMode)||!!gtSheet.invertArt
+      // Extend on a sheet with a traced design: one on see-through is grown
+      // (gtBleedModeFor), which is pixels
+      ||(gtSheet.bleedMode==='extend'&&(gtOrder||[]).some(l=>l&&gtCutsOwnLine(gtDesign(l.designId)))); }catch(e){}
     return gt||px(bleedModeNow())||!!(state.bleed&&state.bleed.invert)
       ||(state.designs||[]).some(d=>d.look&&d.look.bleed&&(px(d.look.bleed.mode)||d.look.bleed.invert));
   }catch(e){ return true; }
@@ -50019,11 +50024,13 @@ function gtArtDraw(d,f,x,y){
 // Built once per design and per radius and kept: it is a few hundred draws of
 // the whole picture, which is nothing once and a great deal per tag per sheet.
 const gtGrown=new Map();
-function gtGrowArt(id,img,bpx){
-  const key=id+'@'+bpx;
+function gtGrowArt(id,img,bpx,trim){
+  const t=Math.max(0,Math.round(Number(trim)||0));
+  const key=id+'@'+bpx+(t?'~'+t:'');
   const had=gtGrown.get(key);
   if(had) return had;
   const W=img.naturalWidth, H=img.naturalHeight;
+  if(t) img=gtErodeArt(img,t);
   const c=document.createElement('canvas');
   c.width=W+bpx*2; c.height=H+bpx*2;
   const ctx=c.getContext('2d');
@@ -50047,6 +50054,30 @@ function gtGrowArt(id,img,bpx){
   gtGrown.set(key,c);
   return c;
 }
+// The artwork with its rim shaved off: t pixels in from every see-through
+// edge (and the picture's own edge) gone, the inside untouched. Each pixel
+// keeps only what every copy of the picture moved up to t pixels away keeps.
+const gtErodeMemo=new WeakMap();
+function gtErodeArt(img,t){
+  let m=gtErodeMemo.get(img);
+  if(!m){ m=new Map(); gtErodeMemo.set(img,m); }
+  if(m.has(t)) return m.get(t);
+  if(m.size>1) m.clear();
+  const W=img.naturalWidth, H=img.naturalHeight;
+  const c=document.createElement('canvas'); c.width=W; c.height=H;
+  c.naturalWidth=W; c.naturalHeight=H;
+  const ctx=c.getContext('2d');
+  ctx.drawImage(img,0,0);
+  ctx.globalCompositeOperation='destination-in';
+  const rings=Math.max(1,Math.min(6,Math.ceil(t/3)));
+  for(let r=1;r<=rings;r++){
+    const rad=t*r/rings, steps=Math.max(8,Math.min(48,Math.ceil(rad*2)));
+    for(let i=0;i<steps;i++){ const a=i/steps*Math.PI*2; ctx.drawImage(img,Math.cos(a)*rad,Math.sin(a)*rad); }
+  }
+  ctx.globalCompositeOperation='source-over';
+  m.set(t,c);
+  return c;
+}
 // Three ways to fill a bleed, because the artwork decides which is right:
 //   offset — grow the artwork's own shape outward. What a cut-out design wants.
 //   mirror — fold the edges of the box outward. What a full-bleed pattern wants.
@@ -50064,7 +50095,7 @@ function gtDrawArt(ctx,img,x,y,w,h,b,sc,mode,id,gap){
   // the Custom Print Template's way
   if(b>0&&w>0&&h>0&&(mode==='extend'||mode==='content'||mode==='ai'
      ||((mode==='mirror'||mode==='scale')&&(trim>0||gx>0||gy>0))
-     ||(mode==='offset'&&trim>0))){
+     ||(mode==='offset'&&trim>0&&gtArtOpaque(img)))){
     const bx=b+gx, by=b+gy;
     if(mode==='scale'&&!gx&&!gy){
       const t=Math.min(trim,Math.floor((Math.min(img.naturalWidth,img.naturalHeight)-2)/2));
@@ -50102,9 +50133,13 @@ function gtDrawArt(ctx,img,x,y,w,h,b,sc,mode,id,gap){
   if(b>0&&img.naturalWidth&&w>0){
     // the bleed said in the picture's own pixels, which is what the growing
     // works in. Capped: a huge bleed on a huge picture is a canvas nobody needs.
+    // Trim edge first on a shape cut out of see-through: its rim is shaved off
+    // the shape itself (the box's edge is see-through, so shaving that did
+    // nothing) and the shape grown back from inside, that much further
+    const tpx=Math.min(trim,Math.max(0,Math.floor((Math.min(img.naturalWidth,img.naturalHeight)-2)/2)));
     const grown=mm=>{
-      const bpx=Math.max(1,Math.min(240,Math.round(mm*img.naturalWidth/w)));
-      const g=gtGrowArt(id||'x',img,bpx);
+      const bpx=Math.max(1,Math.min(240,Math.round(mm*img.naturalWidth/w)))+tpx;
+      const g=gtGrowArt(id||'x',img,bpx,tpx);
       const bx=bpx*w/img.naturalWidth;    // and back to mm, after the rounding
       const by=bpx*h/img.naturalHeight;
       ctx.drawImage(g,(x-bx)*sc,(y-by)*sc,(w+bx*2)*sc,(h+by*2)*sc);
@@ -50234,7 +50269,7 @@ function gtPutArt(ctx,img,key,art,x,y,w,h,b,sc,vec,invert,box,design){
   // an edge trimmed off first (Trim px) is cut off the page and the bleed
   // stretched from inside it (ix/iy, mm on the sheet's axes - img is already
   // turned with the design).
-  const bm=gtSheet.bleedMode;
+  const bm=design?gtBleedModeFor(cutOf,img,b):gtSheet.bleedMode;
   const trimPx=Math.max(0,Number(gtSheet.bleedTrimPx)||0);
   const ix=trimPx&&img.naturalWidth?trimPx/img.naturalWidth*r.w:0;
   const iy=trimPx&&img.naturalHeight?trimPx/img.naturalHeight*r.h:0;
@@ -50294,7 +50329,7 @@ function gtPutArt(ctx,img,key,art,x,y,w,h,b,sc,vec,invert,box,design){
     }
     gtPcRo._rects.push(pcR);
   }catch(e){}
-  const took=vec?vec.take({id:key,turn,...(own&&(ix||iy)?{ix,iy}:{})},r,g,gap,clip,!invert,own?gtSheet.bleedMode:null):false;
+  const took=vec?vec.take({id:key,turn,...(own&&(ix||iy)?{ix,iy}:{})},r,g,gap,clip,!invert,own?bm:null,bm):false;
   if(pcR) pcR.placed=!!took;          // its page is under the render, not its pixels
   if(took===true) return;
   // A CMYK PDF's Content-aware / AI band (pixels round its placed page) is
@@ -50334,7 +50369,7 @@ function gtPutArt(ctx,img,key,art,x,y,w,h,b,sc,vec,invert,box,design){
   if(invert) ctx.filter='invert(1)';
   // a PDF drawn as its page prints (printArtImg), its bleed made as the
   // export makes it (printBleedMode); a fill is made from the file's own pixels
-  const gx=!gtPcRo||gtPcRo.forExport, bmP=printBleedMode(img,gx,gtSheet.bleedMode);
+  const gx=!gtPcRo||gtPcRo.forExport, bmP=printBleedMode(img,gx,bm);
   const pimg=printArtImg(img,gx,gtPcRo);
   gtDrawArt(ctx,pimg,r.x,r.y,r.w,r.h,g,sc,bmP,turn?key+'@t'+turn:key,gap);
   // a pixel short of the trim, so the ring overlaps the placed page rather
@@ -50351,7 +50386,14 @@ function gtPutArt(ctx,img,key,art,x,y,w,h,b,sc,vec,invert,box,design){
   if(took==='offset'){
     ctx.filter='none';
     ctx.globalCompositeOperation='destination-out';
-    ctx.drawImage(gtPunchMask(img,Math.max(1,Math.round(r.w*sc)),Math.max(1,Math.round(r.h*sc)),artOverlapPx(sc)),
+    // its rim trimmed (Trim edge first on a see-through shape): the hole is
+    // the trimmed shape, so the grown raster covers the rim and the placed
+    // page's own rim does not print through it
+    const tr=Math.max(0,Math.round(Number(gtSheet.bleedTrimPx)||0));
+    const pw=pimg.naturalWidth||img.naturalWidth;
+    const ti=tr>0&&bmP==='offset'&&!gtArtOpaque(pimg)?Math.max(1,Math.round(tr*img.naturalWidth/pw)):0;
+    const mk=ti?gtErodeArt(img,Math.min(ti,Math.max(0,Math.floor((Math.min(img.naturalWidth,img.naturalHeight)-2)/2)))):img;
+    ctx.drawImage(gtPunchMask(mk,Math.max(1,Math.round(r.w*sc)),Math.max(1,Math.round(r.h*sc)),artOverlapPx(sc)),
       r.x*sc,r.y*sc,r.w*sc,r.h*sc);
   }
   ctx.restore();
@@ -50371,6 +50413,18 @@ function gtArtOpaque(img){
   }catch(e){}
   gtOpaqueMemo.set(img,ok);
   return ok;
+}
+// The bleed style a design is drawn with. Extend, Mirror, Content-aware and
+// AI fill all work outward from the picture's box. A design cut to a line traced
+// round a shape on see-through has nothing at that box but see-through, so they
+// left the shape bare at its cut: no bleed at all (a Ramadan tag uploaded as a
+// PNG, 2026-12-18). Its bleed is the shape grown outward instead - Offset, as
+// Illustrator's Offset Path does. Stretch enlarges the shape itself, so it stays.
+function gtBleedModeFor(d,img,b){
+  const m=gtSheet.bleedMode;
+  if(!(b>0)||!d||d.cutSheet||!(m==='extend'||m==='mirror'||m==='content'||m==='ai')) return m;
+  if(!gtCutsOwnLine(d)||!img||!img.naturalWidth) return m;
+  return gtArtOpaque(img)?m:'offset';
 }
 // the artwork as a hard mask at this size: every pixel it touches, opaque
 const gtPunchMasks=new WeakMap();
@@ -53134,6 +53188,8 @@ function gtSyncBleedChips(){
   if(ia) ia.checked=!!gtSheet.invertArt;
   const tp=document.getElementById('gtBleedTrimPx');
   if(tp&&document.activeElement!==tp) tp.value=gtSheet.bleedTrimPx||0;
+  const dtp=document.getElementById('gtDesignTrimPx');
+  if(dtp&&document.activeElement!==dtp) dtp.value=gtSheet.bleedTrimPx||0;
 }
 // whether the cut file goes out beside the PDF — here and from Magic Create
 function gtSyncPltToggle(){
@@ -55649,7 +55705,7 @@ function gtDrawDesign(){
   }else if(img){
     ctx.save();
     gtClipToTrace(ctx,d,draw,gtBleedOf(d),sc);
-    gtDrawArt(ctx,img,draw.x,draw.y,draw.w,draw.h,gtArtGrow(d,gtBleedOf(d),draw),sc,gtSheet.bleedMode,d.id,
+    gtDrawArt(ctx,img,draw.x,draw.y,draw.w,draw.h,gtArtGrow(d,gtBleedOf(d),draw),sc,gtBleedModeFor(d,img,gtBleedOf(d)),d.id,
       {x:Math.max(draw.x,tag.w-(draw.x+draw.w)),y:Math.max(draw.y,tag.h-(draw.y+draw.h))});
     ctx.restore();
   }
@@ -57103,6 +57159,12 @@ document.getElementById('gtBleedModeSeg').addEventListener('click',async e=>{
   gtSheet.bleedMode=b.dataset.gtbm;
   gtArtWriteInputs(); gtSyncBleedChips(); gtArtChanged();
 });
+// Trim edge first, set from the design as well as the sheet: the same figure
+document.getElementById('gtDesignTrimPx').addEventListener('input',e=>{
+  const v=parseInt(e.target.value,10);
+  gtSheet.bleedTrimPx=isFinite(v)&&v>0?Math.min(50,v):0;
+  gtSyncBleedChips(); gtArtChanged();
+});
 // A sticker sheet: the page is read again for every red line on it, and drawn
 // again without them. Every design on the same file goes the same way, since
 // they share the one picture.
@@ -57641,7 +57703,7 @@ function gtVecTaker(forms,place){
   // noInvert: a back picture, which Invert colours never touches
   // turn: set while a turned placeholder is drawn (gtRenderPage) - each page
   // placed then is turned with it
-  const me={turn:null,pdf:id=>!!(forms.get(id)&&forms.get(id).pdf),take(d,r,b,gap,clip,noInvert,whole){
+  const me={turn:null,pdf:id=>!!(forms.get(id)&&forms.get(id).pdf),take(d,r,b,gap,clip,noInvert,whole,mode){
     // d.turn: the design's artwork turned, so its page goes in turned the same
     const put=o=>{ if(d.turn) o={...o,rect:gtTurnRect(o.rect,d.turn)}; place.push(me.turn?{...o,turn:me.turn}:o); };
     if(!forms.has(d.id)) return false;
@@ -57660,12 +57722,15 @@ function gtVecTaker(forms,place){
     // ring round the trim cannot carry. So the page goes in whole at its box
     // and the grown bleed is drawn over it with a hole wherever the artwork
     // itself is (see gtDrawTag) — only the growth is pixels.
-    if(b>0&&gtSheet.bleedMode==='offset'){
+    // mode: the style this design is drawn with (gtBleedModeFor) - a shape
+    // traced on see-through is grown whatever the sheet's style says
+    const bm=mode||gtSheet.bleedMode;
+    if(b>0&&bm==='offset'){
       put({key:d.id,rect:{x:r.x,y:r.y,w:r.w,h:r.h},clip});
       return 'offset';
     }
     const gapped=!!gap&&(gap.x>0.05||gap.y>0.05);
-    if(b>0&&(gtSheet.bleedMode!=='scale'||gapped)){
+    if(b>0&&(bm!=='scale'||gapped)){
       put({key:d.id,rect:{x:r.x,y:r.y,w:r.w,h:r.h},clip});
       return 'ring';
     }
