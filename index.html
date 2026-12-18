@@ -54815,9 +54815,137 @@ document.getElementById('gtBaseDelBtn').addEventListener('click',async()=>{
   await gtSaveLib(); gtSyncShapeSlots(); gtDraw();
 });
 document.getElementById('gtDesignSearch').addEventListener('input',()=>gtRenderDesignList());
+// ---------- a red cut line drawn round a picture ----------
+// Artwork sent as a picture with its cut line drawn on it in red, on a plain
+// background (Sofia Rose, 2026-12-18): cut out along the middle of the red
+// line, the red painted over from just inside it so none prints at the edge,
+// and everything outside made see-through - so the trace finds the line and
+// the bleed grows from it. null where there is no such line: it has to close
+// right round the artwork without running off the picture, hold a good part of
+// it, and have nothing but a plain colour (or see-through) outside it - a
+// photo with red in it is left alone.
+function gtChamfer(src,W,H){
+  const N=W*H, d=new Float32Array(N), D=1.4142;
+  for(let i=0;i<N;i++) d[i]=src[i]?0:1e9;
+  for(let y=0;y<H;y++) for(let x=0;x<W;x++){ const i=y*W+x; let v=d[i]; if(!v) continue;
+    if(x>0&&d[i-1]+1<v) v=d[i-1]+1;
+    if(y>0){ const u=i-W; if(d[u]+1<v) v=d[u]+1;
+      if(x>0&&d[u-1]+D<v) v=d[u-1]+D;
+      if(x<W-1&&d[u+1]+D<v) v=d[u+1]+D; }
+    d[i]=v; }
+  for(let y=H-1;y>=0;y--) for(let x=W-1;x>=0;x--){ const i=y*W+x; let v=d[i]; if(!v) continue;
+    if(x<W-1&&d[i+1]+1<v) v=d[i+1]+1;
+    if(y<H-1){ const u=i+W; if(d[u]+1<v) v=d[u]+1;
+      if(x<W-1&&d[u+1]+D<v) v=d[u+1]+D;
+      if(x>0&&d[u-1]+D<v) v=d[u-1]+D; }
+    d[i]=v; }
+  return d;
+}
+async function gtRedLineCut(blob,filename){
+  const raster=/^image\/(png|jpeg|webp)$/i.test((blob&&blob.type)||'')
+    ||/\.(png|jpe?g|webp)$/i.test(String(filename||(blob&&blob.name)||''));
+  if(!blob||!raster) return null;
+  let bmp=null;
+  try{ bmp=await createImageBitmap(blob); }catch(e){ return null; }
+  const W=bmp.width, H=bmp.height, N=W*H;
+  // a very big picture is left as it is: the maps below are several bytes a pixel
+  if(N<40000||N>16e6){ try{ bmp.close(); }catch(e){} return null; }
+  const c=document.createElement('canvas'); c.width=W; c.height=H;
+  const x=c.getContext('2d',{willReadFrequently:true});
+  x.drawImage(bmp,0,0); try{ bmp.close(); }catch(e){}
+  const img=x.getImageData(0,0,W,H), p=img.data;
+  const red=new Uint8Array(N); let nr=0;
+  for(let i=0;i<N;i++){ const o=i*4, r=p[o], g=p[o+1], b=p[o+2];
+    if(p[o+3]>128&&r>=200&&g<=120&&b<=175&&r-g>=120){ red[i]=1; nr++; } }
+  if(nr<200) return null;
+  // gaps in the line (anti-aliasing, a compressed JPEG) closed up to 2k px
+  const k=Math.max(2,Math.round(Math.min(W,H)/400));
+  const dR=gtChamfer(red,W,H);
+  // outside: everything reached from the picture's edge without crossing it
+  const out=new Uint8Array(N), st=new Int32Array(N); let sp=0;
+  const seed=i=>{ if(!out[i]&&dR[i]>k){ out[i]=1; st[sp++]=i; } };
+  for(let xx=0;xx<W;xx++){ seed(xx); seed((H-1)*W+xx); }
+  for(let yy=0;yy<H;yy++){ seed(yy*W); seed(yy*W+W-1); }
+  while(sp){ const i=st[--sp], xx=i%W;
+    if(xx>0) seed(i-1); if(xx<W-1) seed(i+1); if(i>=W) seed(i-W); if(i<N-W) seed(i+W); }
+  let nIn=0, edgeIn=false;
+  for(let i=0;i<N;i++) if(!out[i]) nIn++;
+  for(let xx=0;xx<W&&!edgeIn;xx++) if(!out[xx]||!out[(H-1)*W+xx]) edgeIn=true;
+  for(let yy=0;yy<H&&!edgeIn;yy++) if(!out[yy*W]||!out[yy*W+W-1]) edgeIn=true;
+  if(edgeIn||nIn<0.1*N||nIn>0.98*N) return null;
+  // the outside is plain: one colour, or see-through
+  const bins=new Map(); let nOut=0;
+  for(let i=0;i<N;i+=3){ if(!out[i]) continue; nOut++; const o=i*4;
+    const key=p[o+3]<20?-1:((p[o]>>4)<<8)|((p[o+1]>>4)<<4)|(p[o+2]>>4);
+    bins.set(key,(bins.get(key)||0)+1); }
+  let top=-2, topN=0; bins.forEach((n,key)=>{ if(n>topN){ topN=n; top=key; } });
+  if(!nOut) return null;
+  let near=0;
+  if(top===-1){ for(let i=0;i<N;i+=3) if(out[i]&&p[i*4+3]<20) near++; }
+  else{
+    const tr=((top>>8)&15)*16+8, tg=((top>>4)&15)*16+8, tb=(top&15)*16+8;
+    for(let i=0;i<N;i+=3){ if(!out[i]) continue; const o=i*4;
+      if(Math.abs(p[o]-tr)+Math.abs(p[o+1]-tg)+Math.abs(p[o+2]-tb)<=60) near++; }
+  }
+  // anything else out there (a name under a red ring) would be thrown away
+  if(near<0.99*nOut) return null;
+  // one outline: a sheet of tags, each ringed in red, is not one cut
+  { const seen=new Uint8Array(N); let big=0;
+    for(let s0=0;s0<N;s0++){ if(out[s0]||seen[s0]) continue;
+      let n=0; seen[s0]=1; st[sp++]=s0;
+      while(sp){ const i=st[--sp], xx=i%W; n++;
+        if(xx>0&&!out[i-1]&&!seen[i-1]){ seen[i-1]=1; st[sp++]=i-1; }
+        if(xx<W-1&&!out[i+1]&&!seen[i+1]){ seen[i+1]=1; st[sp++]=i+1; }
+        if(i>=W&&!out[i-W]&&!seen[i-W]){ seen[i-W]=1; st[sp++]=i-W; }
+        if(i<N-W&&!out[i+W]&&!seen[i+W]){ seen[i+W]=1; st[sp++]=i+W; } }
+      if(n>=0.02*N) big++;
+      // and nothing else red out there - a name or a heart under a red ring
+      // would be thrown away with the background
+      else if(n>Math.max(300,0.0005*N)) return null; }
+    if(big!==1) return null; }
+  // the line's width, from the red along the edge, and the cut down its middle
+  const dO=gtChamfer(out,W,H);
+  let per=0, ringRed=0;
+  for(let i=0;i<N;i++){ if(!out[i]&&dO[i]<=1) per++; if(red[i]&&!out[i]&&dO[i]<=3*k+12) ringRed++; }
+  const band=3*k+12, w=Math.max(1,Math.min(30,ringRed/Math.max(1,per)));
+  // a line, not a red shape: solid red artwork (a heart, a bold logo) fills
+  // the whole band along its edge, and cut at its "middle" it was cut into
+  if(w>=0.6*band) return null;
+  const at=k+w/2;
+  const cut=new Uint8Array(N);
+  for(let i=0;i<N;i++) if(!out[i]&&dO[i]>at) cut[i]=1;
+  // the red left just inside the cut painted over from the colours beside it
+  const bad=new Uint8Array(N); let todo=[];
+  for(let i=0;i<N;i++) if(cut[i]&&dO[i]<=at+w+3&&dR[i]<=1){ bad[i]=1; todo.push(i); }
+  for(let pass=0;todo.length&&pass<Math.ceil(2*w)+8;pass++){
+    const fix=[], left=[];
+    for(const i of todo){ const xx=i%W;
+      let r=0,g=0,b=0,n=0;
+      for(const j of [i-1,i+1,i-W,i+W,i-W-1,i-W+1,i+W-1,i+W+1]){
+        if(j<0||j>=N||!cut[j]||bad[j]) continue;
+        const jx=j%W; if(Math.abs(jx-xx)>1) continue;
+        r+=p[j*4]; g+=p[j*4+1]; b+=p[j*4+2]; n++; }
+      if(n) fix.push(i,r/n,g/n,b/n); else left.push(i); }
+    if(!fix.length) break;
+    for(let f=0;f<fix.length;f+=4){ const i=fix[f], o=i*4;
+      p[o]=fix[f+1]; p[o+1]=fix[f+2]; p[o+2]=fix[f+3]; bad[i]=0; }
+    todo=left;
+  }
+  for(let i=0;i<N;i++) if(!cut[i]) p[i*4+3]=0;
+  x.putImageData(img,0,0);
+  const png=await new Promise(r=>c.toBlob(r,'image/png'));
+  c.width=c.height=0;
+  return png?{blob:png,width:w}:null;
+}
+const gtRedCut=new WeakSet();
 // One-off artwork, from a file or from the clipboard: the same design either
 // way, held in this session's own corner and never given a path in the folder.
 async function gtAdhocDesign(blob,filename){
+  // a red cut line drawn on the picture: cut out along it (gtRedLineCut)
+  let red=null; try{ red=await gtRedLineCut(blob,filename); }catch(e){ red=null; }
+  // asked, not done: a red frame that is part of the design looks the same
+  if(red&&!confirm('A red cut line was found round this picture.\n\nOK: cut it out along the red line and use that as its cut line.\nCancel: keep the picture as it is.')) red=null;
+  if(red){ blob=red.blob; filename=String(filename||'art').replace(/\.[^.]+$/,'')+'.png'; }
   const id=gtId('d');
   const name=String(filename||'Pasted image').replace(/\.[^.]+$/,'')||'Pasted image';
   const path='adhoc/'+id+'-'+(filename||'art.png');
@@ -54825,6 +54953,14 @@ async function gtAdhocDesign(blob,filename){
   const d=gtNormalizeDesign({id,name,file:path,adhoc:true,fields:[],bleed:gtNewBleed()});
   gtLib.designs.push(d);
   try{ gtImgs.set(id,await loadImage(await gtArtURL(blob,path,true))); }catch(e){}
+  // and its cut line traced off that edge straight away, no outset - the cut
+  // is where the red line was
+  if(red&&gtImgs.get(id)) try{
+    const loop=gtTraceDesign(d,50);
+    if(loop){ const rb=gtFitRef();
+      d.trace={loop,out:0,thr:50,sm:GT_TRACE_SMOOTH,smv:2,on:true,ownSize:true,refBox:{w:rb.w,h:rb.h}};
+      gtRedCut.add(d); }
+  }catch(e){}
   await gtSaveLib();
   return d;
 }
@@ -55032,7 +55168,8 @@ document.getElementById('gtAddAiBtn').addEventListener('click',async()=>{
 
 const gtAdhocSaid=d=>showMsg(document.getElementById('gtLibMsg'),
   `✓ ${d.name} is on this order as a one-off — nothing has been written to the folder. `
-  +`Drop the file into the designs folder if it should come back next time.`,true);
+  +`Drop the file into the designs folder if it should come back next time.`
+  +(gtRedCut.has(d)?' Its red cut line was found: the picture is cut out along it and the cut line traced.':''),true);
 document.getElementById('gtAddDesignBtn').addEventListener('click',async()=>{
   const file=await gtPickFile('image/png,image/jpeg,image/webp,application/pdf,'
     +'.png,.jpg,.jpeg,.webp,.pdf,.ai');
