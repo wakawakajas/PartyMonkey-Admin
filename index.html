@@ -9615,6 +9615,7 @@ body.lt:not(.dk) .fpk-it.on{background:#E6E1FD;}
             <label class="field" title="Rounds every sharp corner of the cut line, inside and out, to this radius - a rectangle comes out a rounded rectangle, a traced outline loses its points and notches. The extra rectangles are rounded too. 0 keeps the corners sharp."><span>ROUND (mm)</span><input type="number" step="0.5" min="0" id="gtTraceRd" value="0"/></label>
           </div>
           <button title="Reads the edge of the artwork and draws the cut line round it, using Outset, Smooth and Tightness." class="btn-outline btn-sm" id="gtTraceBtn" style="width:100%;margin-top:9px;">Trace the artwork</button>
+          <button title="For a picture with its cut line drawn round it in red, on a plain background: cuts the picture out along the middle of the red line, paints the red over so none prints, and traces the cut line there (no outset)." class="btn-outline btn-sm" id="gtRedCutBtn" style="width:100%;margin-top:6px;">✂ Cut along red line</button>
           <div id="gtTraceMsg"></div>
           <div id="gtCutSizeWrap" hidden>
             <div class="grid2" style="margin-top:9px;">
@@ -54937,15 +54938,9 @@ async function gtRedLineCut(blob,filename){
   c.width=c.height=0;
   return png?{blob:png,width:w}:null;
 }
-const gtRedCut=new WeakSet();
 // One-off artwork, from a file or from the clipboard: the same design either
 // way, held in this session's own corner and never given a path in the folder.
 async function gtAdhocDesign(blob,filename){
-  // a red cut line drawn on the picture: cut out along it (gtRedLineCut)
-  let red=null; try{ red=await gtRedLineCut(blob,filename); }catch(e){ red=null; }
-  // asked, not done: a red frame that is part of the design looks the same
-  if(red&&!confirm('A red cut line was found round this picture.\n\nOK: cut it out along the red line and use that as its cut line.\nCancel: keep the picture as it is.')) red=null;
-  if(red){ blob=red.blob; filename=String(filename||'art').replace(/\.[^.]+$/,'')+'.png'; }
   const id=gtId('d');
   const name=String(filename||'Pasted image').replace(/\.[^.]+$/,'')||'Pasted image';
   const path='adhoc/'+id+'-'+(filename||'art.png');
@@ -54953,14 +54948,6 @@ async function gtAdhocDesign(blob,filename){
   const d=gtNormalizeDesign({id,name,file:path,adhoc:true,fields:[],bleed:gtNewBleed()});
   gtLib.designs.push(d);
   try{ gtImgs.set(id,await loadImage(await gtArtURL(blob,path,true))); }catch(e){}
-  // and its cut line traced off that edge straight away, no outset - the cut
-  // is where the red line was
-  if(red&&gtImgs.get(id)) try{
-    const loop=gtTraceDesign(d,50);
-    if(loop){ const rb=gtFitRef();
-      d.trace={loop,out:0,thr:50,sm:GT_TRACE_SMOOTH,smv:2,on:true,ownSize:true,refBox:{w:rb.w,h:rb.h}};
-      gtRedCut.add(d); }
-  }catch(e){}
   await gtSaveLib();
   return d;
 }
@@ -55168,8 +55155,7 @@ document.getElementById('gtAddAiBtn').addEventListener('click',async()=>{
 
 const gtAdhocSaid=d=>showMsg(document.getElementById('gtLibMsg'),
   `✓ ${d.name} is on this order as a one-off — nothing has been written to the folder. `
-  +`Drop the file into the designs folder if it should come back next time.`
-  +(gtRedCut.has(d)?' Its red cut line was found: the picture is cut out along it and the cut line traced.':''),true);
+  +`Drop the file into the designs folder if it should come back next time.`,true);
 document.getElementById('gtAddDesignBtn').addEventListener('click',async()=>{
   const file=await gtPickFile('image/png,image/jpeg,image/webp,application/pdf,'
     +'.png,.jpg,.jpeg,.webp,.pdf,.ai');
@@ -56918,7 +56904,7 @@ function gtCutSizeWrite(){
   // A sticker sheet's lines are cut exactly as the PDF draws them: outset, round
   // and size reach only the main line — one sticker of many — so they are off
   const sheet=!!(d&&d.cutSheet&&d.trace&&d.trace.auto);
-  ['gtTraceOut','gtTraceSm','gtTraceRd','gtTraceBtn'].forEach(id=>document.getElementById(id).disabled=sheet);
+  ['gtTraceOut','gtTraceSm','gtTraceRd','gtTraceBtn','gtRedCutBtn'].forEach(id=>document.getElementById(id).disabled=sheet);
   if(sheet) document.getElementById('gtTraceThr').disabled=true;
   document.querySelectorAll('#gtCutShapeSeg [data-gtcs]').forEach(x=>{ if(x.dataset.gtcs!=='none') x.disabled=sheet; });
   wrap.hidden=!b||sheet;
@@ -57499,6 +57485,69 @@ document.getElementById('gtTraceBtn').addEventListener('click',()=>{
       +'press Save cut line to keep it, or switch it off above to go back to the placeholder.',true);
     gtArtChanged();
   },30);
+});
+
+// Cut along red line: the design's picture cut out along the red line drawn
+// round it (gtRedLineCut) and its cut line traced there, with no outset. Done
+// from here, when asked - a red frame that is part of the design looks the
+// same as a cut line, so it is never done on its own at upload.
+document.getElementById('gtRedCutBtn').addEventListener('click',async()=>{
+  const d=gtCurrentDesign, msg=document.getElementById('gtTraceMsg');
+  if(!d) return;
+  if(gtIsPdfFile(d.file)||d.cutSheet){
+    showMsg(msg,'This is for a picture (PNG, JPG or WebP). A PDF has its red cut line read from the PDF itself.',false);
+    return;
+  }
+  // a Pigu folder one-off is read off its file again on every visit and on
+  // every computer, and keeps its path (its saved words go by it): a picture
+  // changed here would not stay changed
+  // nor is a library design's, kept in the designs folder
+  if(gtIsPiguFile(d.file)||!d.adhoc){
+    showMsg(msg,(d.adhoc?'This picture comes from the Pigu folder':'This is a library design, kept in the designs folder')
+      +', which is read again on every visit - a cut made here would not stay. '
+      +'Upload or paste the picture as a one-off (Add design) and cut it there.',false);
+    return;
+  }
+  const btn=document.getElementById('gtRedCutBtn'); btn.disabled=true;
+  try{
+    showMsg(msg,'Looking for the red line…',true);
+    let src=gtAssets.get(d.file)||null;
+    if(!src&&gtDir) try{ src=await gtDirRead(gtDir,d.file); }catch(e){ src=null; }
+    let red=null;
+    try{ red=src?await gtRedLineCut(src,d.file):null; }catch(e){ red=null; }
+    if(gtCurrentDesign!==d) return;
+    if(!red){
+      showMsg(msg,'No red cut line found. It has to be one thin red line closed right round the artwork, '
+        +'on a plain background (or see-through), with nothing else outside it.',false);
+      return;
+    }
+    // the picture swapped as a crop swaps it (cropApplyGt): a new path, so
+    // nothing holding the old picture under the old name mixes them up
+    const path='adhoc/'+d.id+'-'+Date.now()+'.png';
+    const img=await loadImage(await gtArtURL(red.blob,path,true));
+    if(gtCurrentDesign!==d) return;
+    gtAssets.set(path,red.blob);
+    d.file=path;
+    gtImgs.set(d.id,img);
+    [...gtGrown.keys()].forEach(k=>{ if(k.startsWith(d.id+'@')) gtGrown.delete(k); });
+    // the cut where the red line was: traced off the new edge, no outset
+    const loop=gtTraceDesign(d,50);
+    if(loop){
+      const more=d.trace&&d.trace.more, rb=gtFitRef();
+      gtCutUnpin(d);
+      // and the art as it is now, or Discard put the old pins back on the new line
+      if(gtCutDraft&&gtCutDraft.id===d.id&&gtCutDraft.art!==undefined) gtCutDraft.art=JSON.parse(JSON.stringify(d.art||null));
+      d.trace={loop,out:0,thr:50,sm:GT_TRACE_SMOOTH,smv:2,on:true,ownSize:true,refBox:{w:rb.w,h:rb.h},...(more?{more}:{})};
+      // saved with the picture, not held as a draft: Discard would put back a
+      // line read off the old picture
+      if(gtCutDraft&&gtCutDraft.id===d.id) gtCutDraft.saved=JSON.parse(JSON.stringify(d.trace));
+    }
+    await gtSaveLib();
+    gtArtWriteInputs(); gtArtChanged();
+    if(typeof gtRenderOrder==='function') gtRenderOrder();
+    showMsg(msg,loop?'✓ Cut out along the red line, the red painted over, and the cut line traced there.'
+      :'Cut out along the red line, but the edge could not be traced - press Trace the artwork.',!!loop);
+  }finally{ btn.disabled=false; }
 });
 
 // ---------- export ----------
