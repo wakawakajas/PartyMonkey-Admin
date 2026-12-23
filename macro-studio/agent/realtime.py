@@ -21,6 +21,9 @@ HEARTBEAT_SECONDS = 25
 # The sign-in token lasts an hour; reconnecting well inside that hands the
 # socket a fresh one, and the reconnect itself triggers a catch-up pass.
 RECONNECT_SECONDS = 50 * 60
+# Joining is two steps: Supabase accepts the channel (phx_reply), then says in
+# a separate "system" message whether it is really watching the tables.
+SUBSCRIBE_SECONDS = 30
 
 
 class Listener:
@@ -90,7 +93,7 @@ class Listener:
             started = time.time()
             beat_at = started
             heard_at = started
-            joined = False
+            subscribed = False
             while not self._stop.is_set():
                 if time.time() - started > RECONNECT_SECONDS:
                     cloud.token = None                  # fresh token next time
@@ -104,6 +107,8 @@ class Listener:
                     ref += 1
                     ws.send(json.dumps({"topic": "phoenix", "event": "heartbeat",
                                         "payload": {}, "ref": str(ref)}))
+                if not subscribed and time.time() - started > SUBSCRIBE_SECONDS:
+                    raise RuntimeError("realtime never confirmed the subscription")
                 if raw is None:
                     # Supabase answers every heartbeat; silence this long means
                     # the socket is dead even though recv() has not failed
@@ -118,15 +123,25 @@ class Listener:
                 event = msg.get("event")
                 if event == "phx_reply" and msg.get("topic") == topic:
                     status = (msg.get("payload") or {}).get("status")
-                    if status == "ok" and not joined:
-                        joined = True
-                        self.connected = True
-                        self.last_error = ""
-                        self._on_change()               # catch up on what was missed
-                    elif status == "error":
+                    # "ok" here is only the channel, not the tables: a socket
+                    # can stop at this step, answer every heartbeat and never
+                    # push a row. The "system" message below is the real yes.
+                    if status == "error":
                         cloud.token = None              # likely expired: sign in afresh
                         raise RuntimeError("realtime join refused: "
                                            + json.dumps(msg.get("payload"))[:200])
+                elif event == "system" and msg.get("topic") == topic:
+                    said = msg.get("payload") or {}
+                    if said.get("status") == "error":
+                        cloud.token = None
+                        raise RuntimeError("realtime subscription failed: "
+                                           + json.dumps(said)[:200])
+                    if (said.get("extension") == "postgres_changes"
+                            and said.get("status") == "ok" and not subscribed):
+                        subscribed = True
+                        self.connected = True
+                        self.last_error = ""
+                        self._on_change()               # catch up on what was missed
                 elif event == "phx_error" or event == "phx_close":
                     return
                 elif event == "postgres_changes":

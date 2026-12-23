@@ -48,6 +48,7 @@ DEFAULTS: dict[str, Any] = {
 BIGSELLER_URL = "https://www.bigseller.com/web/order/index.htm?status=new"
 PICKUP_CARRIER = "seller store pick up"
 SGT = timezone(timedelta(hours=8))
+SAFETY_LOOK_SECONDS = 120
 
 _lock = threading.Lock()
 _state: dict[str, Any] = {"running": False, "last_error": "", "last_pass_at": "", "jobs_done": 0}
@@ -315,6 +316,7 @@ def status() -> dict:
     cfg = load()
     return {"enabled": bool(cfg.get("enabled")), "watching": bool(_state["running"]),
             "last_pass_at": _state["last_pass_at"], "last_error": _state["last_error"],
+            "live": watcher._listener.connected, "live_error": watcher._listener.last_error,
             "jobs_done": _state["jobs_done"], "config_file": str(CONFIG_PATH)}
 
 
@@ -365,11 +367,11 @@ class Watcher:
             elif retry:
                 timeout = retry
             elif self._listener.connected:
-                # pushed only: no timed look while the socket is up. A dead
-                # socket is caught by realtime's heartbeat (75 s of silence),
-                # which wakes this loop and drops it to polling until it is
-                # back; each reconnect runs a catch-up pass.
-                timeout = None
+                # Pushed, with a slow look in shop hours in case the socket is
+                # up but deaf (23 Dec 2026: two presses sat queued). The page
+                # gives up after 180 s, so this must stay under that.
+                # About 360 small requests a day.
+                timeout = SAFETY_LOOK_SECONDS if 8 <= datetime.now(SGT).hour < 20 else 1800
             else:
                 timeout = max(2, int(cfg.get("poll_seconds") or 4)) * 4
             self._wake.wait(timeout)
